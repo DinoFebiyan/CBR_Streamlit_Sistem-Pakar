@@ -1,1 +1,3 @@
 __pycache__/**
+.neon
+.streamlit/secrets.toml

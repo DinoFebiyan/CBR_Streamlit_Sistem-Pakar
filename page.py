@@ -1,57 +1,137 @@
 import os
+import json
+import psycopg2
 import streamlit as st
 from function import hitung_weighted_jaccard
 
 KUNCI_PAKAR = "pakar123"
 
 
-def baca_csv_baris(nama_file):
-    if not os.path.exists(nama_file):
-        return []
+def get_connection():
+    db_url = st.secrets.get("DATABASE_URL") or os.environ.get("DATABASE_URL")
+    if not db_url:
+        st.error("DATABASE_URL belum diatur di .streamlit/secrets.toml atau Environment Variables.")
+        st.stop()
+    return psycopg2.connect(db_url)
+
+
+def init_db_dan_migrasi():
+    conn = get_connection()
+    cur = conn.cursor()
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS gejala (
+            id SERIAL PRIMARY KEY,
+            nama TEXT NOT NULL
+        );
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS kasus_penyakit (
+            id SERIAL PRIMARY KEY,
+            nama_penyakit TEXT NOT NULL,
+            vektor JSONB NOT NULL
+        );
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS kasus_pending (
+            id SERIAL PRIMARY KEY,
+            penyakit_awal TEXT NOT NULL,
+            skor_awal DOUBLE PRECISION NOT NULL,
+            vektor JSONB NOT NULL
+        );
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS usulan_gejala (
+            id SERIAL PRIMARY KEY,
+            nama TEXT NOT NULL
+        );
+    """)
+
+    cur.execute("SELECT COUNT(*) FROM gejala;")
+    jumlah_gejala = cur.fetchone()[0]
+
+    if jumlah_gejala == 0 and os.path.exists("dataGejala.csv"):
+        with open("dataGejala.csv", "r") as f:
+            for baris in f:
+                bersih = baris.replace("\n", "").replace('"', "").strip()
+                if bersih != "":
+                    cur.execute("INSERT INTO gejala (nama) VALUES (%s);", (bersih,))
+
+    cur.execute("SELECT COUNT(*) FROM kasus_penyakit;")
+    jumlah_kasus = cur.fetchone()[0]
+
+    if jumlah_kasus == 0 and os.path.exists("dataPenyakit.csv") and os.path.exists("vektorPenyakit.csv"):
+        daftar_p = []
+        with open("dataPenyakit.csv", "r") as f:
+            for baris in f:
+                bersih = baris.replace("\n", "").replace('"', "").strip()
+                if bersih != "":
+                    daftar_p.append(bersih)
+
+        daftar_v = []
+        with open("vektorPenyakit.csv", "r") as f:
+            for baris in f:
+                if "," in baris:
+                    angka = [float(x) for x in baris.replace("\n", "").split(",")]
+                    daftar_v.append(angka)
+
+        for i in range(min(len(daftar_p), len(daftar_v))):
+            cur.execute(
+                "INSERT INTO kasus_penyakit (nama_penyakit, vektor) VALUES (%s, %s);",
+                (daftar_p[i], json.dumps(daftar_v[i])),
+            )
+
+    conn.commit()
+    cur.close()
+    conn.close()
+
+
+def ambil_semua_gejala():
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT id, nama FROM gejala ORDER BY id ASC;")
+    rows = cur.fetchall()
+    cur.close()
+    conn.close()
+    return [{"id": r[0], "nama": r[1]} for r in rows]
+
+
+def ambil_semua_kasus():
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT id, nama_penyakit, vektor FROM kasus_penyakit ORDER BY id ASC;")
+    rows = cur.fetchall()
+    cur.close()
+    conn.close()
     hasil = []
-    with open(nama_file, "r") as f:
-        for baris in f:
-            bersih = baris.replace("\n", "").replace('"', "")
-            if bersih != "":
-                hasil = hasil + [bersih]
+    for r in rows:
+        vektor = r[2] if isinstance(r[2], list) else json.loads(r[2])
+        hasil.append({"id": r[0], "nama_penyakit": r[1], "vektor": [float(x) for x in vektor]})
     return hasil
-
-
-def baca_vektor(nama_file):
-    if not os.path.exists(nama_file):
-        return []
-    hasil = []
-    with open(nama_file, "r") as f:
-        for baris in f:
-            if "," in baris:
-                angka = [float(x) for x in baris.replace("\n", "").split(",")]
-                hasil = hasil + [angka]
-    return hasil
-
-
-def tulis_baris_aman(nama_file, teks):
-    with open(nama_file, "a+") as f:
-        f.seek(0)
-        isi = f.read()
-        if isi != "" and not isi.endswith("\n"):
-            f.write("\n")
-        f.write(teks + "\n")
 
 
 def simpan_kasus_baru(nama_penyakit, vektor_gejala):
-    penyakit_simpan = '"' + nama_penyakit + '"' if "," in nama_penyakit else nama_penyakit
-    tulis_baris_aman("dataPenyakit.csv", penyakit_simpan)
+    conn = get_connection()
+    cur = conn.cursor()
+    vektor_bersih = [0.0 if x == 0 else round(float(x), 2) for x in vektor_gejala]
+    cur.execute(
+        "INSERT INTO kasus_penyakit (nama_penyakit, vektor) VALUES (%s, %s);",
+        (nama_penyakit, json.dumps(vektor_bersih)),
+    )
+    conn.commit()
+    cur.close()
+    conn.close()
 
-    teks_vektor = ",".join("0" if x == 0 else str(x) for x in vektor_gejala)
-    tulis_baris_aman("vektorPenyakit.csv", teks_vektor)
 
-
-def cek_duplikat_kasus(df_penyakit, df_vektor, nama_penyakit, vektor_baru):
-    for i in range(len(df_penyakit)):
-        if df_penyakit[i] == nama_penyakit:
+def cek_duplikat_kasus(daftar_kasus, nama_penyakit, vektor_baru):
+    for item in daftar_kasus:
+        if item["nama_penyakit"] == nama_penyakit:
             sama = True
             for j in range(len(vektor_baru)):
-                if round(float(df_vektor[i][j]), 2) != round(float(vektor_baru[j]), 2):
+                if round(float(item["vektor"][j]), 2) != round(float(vektor_baru[j]), 2):
                     sama = False
                     break
             if sama:
@@ -59,50 +139,90 @@ def cek_duplikat_kasus(df_penyakit, df_vektor, nama_penyakit, vektor_baru):
     return False
 
 
-def baca_kasus_pending():
-    if not os.path.exists("kasusPending.csv"):
-        return []
-    daftar = []
-    with open("kasusPending.csv", "r") as f:
-        for baris in f:
-            bersih = baris.strip()
-            if "|" in bersih:
-                bagian = bersih.split("|")
-                if len(bagian) == 3:
-                    penyakit_awal = bagian[0].replace('"', "")
-                    skor_awal = float(bagian[1])
-                    vektor_biner = [int(x) for x in bagian[2].split(",")]
-                    daftar.append({
-                        "penyakit_awal": penyakit_awal,
-                        "skor_awal": skor_awal,
-                        "vektor": vektor_biner,
-                    })
-    return daftar
-
-
-def tulis_semua_kasus_pending(daftar):
-    with open("kasusPending.csv", "w") as f:
-        for item in daftar:
-            p_simpan = '"' + item["penyakit_awal"] + '"' if "," in item["penyakit_awal"] else item["penyakit_awal"]
-            v_str = ",".join(str(x) for x in item["vektor"])
-            f.write(f"{p_simpan}|{item['skor_awal']:.4f}|{v_str}\n")
+def ambil_kasus_pending():
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT id, penyakit_awal, skor_awal, vektor FROM kasus_pending ORDER BY id ASC;")
+    rows = cur.fetchall()
+    cur.close()
+    conn.close()
+    hasil = []
+    for r in rows:
+        vektor = r[3] if isinstance(r[3], list) else json.loads(r[3])
+        hasil.append({
+            "id": r[0],
+            "penyakit_awal": r[1],
+            "skor_awal": float(r[2]),
+            "vektor": [int(x) for x in vektor],
+        })
+    return hasil
 
 
 def simpan_kasus_ke_pending(penyakit_awal, skor_awal, vektor_biner):
-    daftar = baca_kasus_pending()
+    daftar = ambil_kasus_pending()
     for item in daftar:
         if item["vektor"] == vektor_biner:
             return False
-    p_simpan = '"' + penyakit_awal + '"' if "," in penyakit_awal else penyakit_awal
-    v_str = ",".join(str(x) for x in vektor_biner)
-    tulis_baris_aman("kasusPending.csv", f"{p_simpan}|{skor_awal:.4f}|{v_str}")
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO kasus_pending (penyakit_awal, skor_awal, vektor) VALUES (%s, %s, %s);",
+        (penyakit_awal, round(float(skor_awal), 4), json.dumps(vektor_biner)),
+    )
+    conn.commit()
+    cur.close()
+    conn.close()
     return True
 
 
+def hapus_kasus_pending(id_pending):
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("DELETE FROM kasus_pending WHERE id = %s;", (id_pending,))
+    conn.commit()
+    cur.close()
+    conn.close()
+
+
+def ambil_usulan_gejala():
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT id, nama FROM usulan_gejala ORDER BY id ASC;")
+    rows = cur.fetchall()
+    cur.close()
+    conn.close()
+    return [{"id": r[0], "nama": r[1]} for r in rows]
+
+
+def tambah_usulan_gejala(nama_gejala):
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("INSERT INTO usulan_gejala (nama) VALUES (%s);", (nama_gejala,))
+    conn.commit()
+    cur.close()
+    conn.close()
+
+
+def hapus_usulan_gejala(id_usulan):
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("DELETE FROM usulan_gejala WHERE id = %s;", (id_usulan,))
+    conn.commit()
+    cur.close()
+    conn.close()
+
+
 def main_page():
-    df_gejala = baca_csv_baris("dataGejala.csv")
-    df_penyakit = baca_csv_baris("dataPenyakit.csv")
-    df_vektor = baca_vektor("vektorPenyakit.csv")
+    if "db_initialized" not in st.session_state:
+        init_db_dan_migrasi()
+        st.session_state.db_initialized = True
+
+    data_gejala = ambil_semua_gejala()
+    data_kasus = ambil_semua_kasus()
+
+    df_gejala = [g["nama"] for g in data_gejala]
+    df_penyakit = [k["nama_penyakit"] for k in data_kasus]
+    df_vektor = [k["vektor"] for k in data_kasus]
 
     if "hasil_cbr" not in st.session_state:
         st.session_state.hasil_cbr = None
@@ -145,7 +265,7 @@ def main_page():
                     if gejala_clean in df_gejala:
                         st.info("Gejala tersebut sudah ada di daftar pilihan di atas.")
                     else:
-                        tulis_baris_aman("usulanGejala.csv", gejala_clean)
+                        tambah_usulan_gejala(gejala_clean)
                         st.success("Usulan gejala telah dikirim dan menunggu persetujuan pakar.")
 
     if st.button("Proses Diagnosa", type="primary", key="btn_proses_diagnosa"):
@@ -230,6 +350,10 @@ def main_page():
 
 
 def pakar_page():
+    if "db_initialized" not in st.session_state:
+        init_db_dan_migrasi()
+        st.session_state.db_initialized = True
+
     if "akses_pakar" not in st.session_state:
         st.session_state.akses_pakar = False
 
@@ -253,9 +377,11 @@ def pakar_page():
                 st.rerun()
         return
 
-    df_gejala = baca_csv_baris("dataGejala.csv")
-    df_penyakit = baca_csv_baris("dataPenyakit.csv")
-    df_vektor = baca_vektor("vektorPenyakit.csv")
+    data_gejala = ambil_semua_gejala()
+    data_kasus = ambil_semua_kasus()
+
+    df_gejala = [g["nama"] for g in data_gejala]
+    df_penyakit = [k["nama_penyakit"] for k in data_kasus]
     daftar_unik_penyakit = list(dict.fromkeys(df_penyakit))
 
     col_title, col_logout = st.columns([3, 1])
@@ -274,7 +400,6 @@ def pakar_page():
         "Edit / Hapus Basis Kasus",
     ])
 
-    # TAB 1: VALIDASI KASUS BARU
     with tab1:
         st.subheader("Antrean Kasus dengan Kemiripan Rendah")
         st.caption(
@@ -282,7 +407,7 @@ def pakar_page():
             "Jika input tidak valid, tolak agar tidak masuk ke basis data."
         )
 
-        antrean_kasus = baca_kasus_pending()
+        antrean_kasus = ambil_kasus_pending()
         if len(antrean_kasus) == 0:
             st.success("Tidak ada antrean kasus baru yang menunggu validasi.")
         else:
@@ -316,7 +441,7 @@ def pakar_page():
                 "Tetapkan Diagnosis Penyakit:",
                 daftar_unik_penyakit,
                 index=default_p_idx,
-                key=f"revise_diag_tab1_{pilih_idx}",
+                key=f"revise_diag_tab1_{kasus_aktif['id']}",
             )
 
             st.write("**Tentukan Bobot Gejala Aktif untuk Disimpan:**")
@@ -329,7 +454,7 @@ def pakar_page():
                         1.0,
                         0.7,
                         0.01,
-                        key=f"slider_retain_tab1_{pilih_idx}_{i}",
+                        key=f"slider_retain_tab1_{kasus_aktif['id']}_{i}",
                     )
                     vektor_simpan.append(b_val)
                 else:
@@ -338,26 +463,23 @@ def pakar_page():
             col_simpan_r, col_tolak_r = st.columns(2)
             with col_simpan_r:
                 if st.button("Simpan ke Basis Kasus", type="primary", key="btn_approve_kasus", use_container_width=True):
-                    if cek_duplikat_kasus(df_penyakit, df_vektor, diagnosis_terpilih, vektor_simpan):
+                    if cek_duplikat_kasus(data_kasus, diagnosis_terpilih, vektor_simpan):
                         st.warning("Kasus identik sudah ada di basis data. Antrean dibersihkan.")
                     else:
                         simpan_kasus_baru(diagnosis_terpilih, vektor_simpan)
                         st.success(f"Kasus valid disimpan sebagai '{diagnosis_terpilih}'.")
-                    antrean_kasus.pop(pilih_idx)
-                    tulis_semua_kasus_pending(antrean_kasus)
+                    hapus_kasus_pending(kasus_aktif["id"])
                     st.rerun()
 
             with col_tolak_r:
                 if st.button("Tolak / Abaikan", key="btn_reject_kasus", use_container_width=True):
-                    antrean_kasus.pop(pilih_idx)
-                    tulis_semua_kasus_pending(antrean_kasus)
+                    hapus_kasus_pending(kasus_aktif["id"])
                     st.info("Kasus ditolak dan dihapus dari antrean.")
                     st.rerun()
 
-    # TAB 2: PERSETUJUAN USULAN GEJALA
     with tab2:
         st.subheader("Usulan Gejala Baru dari Pengguna")
-        usulan_list = baca_csv_baris("usulanGejala.csv")
+        usulan_list = ambil_usulan_gejala()
 
         if len(usulan_list) == 0:
             st.info("Belum ada usulan gejala baru.")
@@ -365,19 +487,21 @@ def pakar_page():
             idx_usulan = st.selectbox(
                 "Pilih Usulan Gejala:",
                 range(len(usulan_list)),
-                format_func=lambda i: f"Usulan {i + 1}: {usulan_list[i]}",
+                format_func=lambda i: f"Usulan {i + 1}: {usulan_list[i]['nama']}",
                 key="select_usulan_gejala",
             )
+            usulan_aktif = usulan_list[idx_usulan]
+
             teks_gejala_edit = st.text_input(
                 "Sempurnakan Redaksi Nama Gejala:",
-                value=usulan_list[idx_usulan],
-                key=f"edit_nama_usulan_{idx_usulan}",
+                value=usulan_aktif["nama"],
+                key=f"edit_nama_usulan_{usulan_aktif['id']}",
             )
 
             st.write("Pilih Penyakit yang Memiliki Gejala Ini (bisa lebih dari satu):")
             penyakit_terpilih_list = []
             for p_idx, nama_p in enumerate(daftar_unik_penyakit):
-                if st.checkbox(nama_p, key=f"cb_penyakit_usulan_{idx_usulan}_{p_idx}"):
+                if st.checkbox(nama_p, key=f"cb_penyakit_usulan_{usulan_aktif['id']}_{p_idx}"):
                     penyakit_terpilih_list.append(nama_p)
 
             bobot_gejala_baru = st.slider(
@@ -386,7 +510,7 @@ def pakar_page():
                 1.0,
                 0.5,
                 0.01,
-                key=f"bobot_usulan_{idx_usulan}",
+                key=f"bobot_usulan_{usulan_aktif['id']}",
             )
 
             col_acc, col_dec = st.columns(2)
@@ -397,41 +521,34 @@ def pakar_page():
                     elif len(penyakit_terpilih_list) == 0:
                         st.error("Pilih minimal satu penyakit yang terkait dengan gejala ini.")
                     else:
-                        g_final = '"' + teks_gejala_edit.strip() + '"' if "," in teks_gejala_edit else teks_gejala_edit.strip()
-                        tulis_baris_aman("dataGejala.csv", g_final)
+                        conn = get_connection()
+                        cur = conn.cursor()
 
-                        vektor_matrix = []
-                        with open("vektorPenyakit.csv", "r") as csvVektor:
-                            for baris in csvVektor:
-                                if "," in baris:
-                                    vektor_matrix.append(baris.replace("\n", "").split(","))
+                        cur.execute("INSERT INTO gejala (nama) VALUES (%s);", (teks_gejala_edit.strip(),))
 
-                        for i in range(len(df_penyakit)):
-                            dataBaru = str(bobot_gejala_baru) if df_penyakit[i] in penyakit_terpilih_list else "0"
-                            vektor_matrix[i].append(dataBaru)
+                        for item in data_kasus:
+                            nilai_tambahan = round(float(bobot_gejala_baru), 2) if item["nama_penyakit"] in penyakit_terpilih_list else 0.0
+                            vektor_update = item["vektor"] + [nilai_tambahan]
+                            cur.execute(
+                                "UPDATE kasus_penyakit SET vektor = %s WHERE id = %s;",
+                                (json.dumps(vektor_update), item["id"]),
+                            )
 
-                        with open("vektorPenyakit.csv", "w") as csvVektor:
-                            for baris in vektor_matrix:
-                                csvVektor.write(",".join(str(x) for x in baris) + "\n")
+                        cur.execute("DELETE FROM usulan_gejala WHERE id = %s;", (usulan_aktif["id"],))
 
-                        usulan_list.pop(idx_usulan)
-                        with open("usulanGejala.csv", "w") as f:
-                            for u in usulan_list:
-                                f.write(u + "\n")
+                        conn.commit()
+                        cur.close()
+                        conn.close()
 
                         st.success("Gejala baru disetujui dan ditambahkan ke basis kasus.")
                         st.rerun()
 
             with col_dec:
                 if st.button("Tolak Usulan Gejala", key="btn_dec_gejala", use_container_width=True):
-                    usulan_list.pop(idx_usulan)
-                    with open("usulanGejala.csv", "w") as f:
-                        for u in usulan_list:
-                            f.write(u + "\n")
+                    hapus_usulan_gejala(usulan_aktif["id"])
                     st.info("Usulan gejala ditolak.")
                     st.rerun()
 
-    # TAB 3: TAMBAH PENYAKIT BARU
     with tab3:
         st.subheader("Tambah Penyakit Baru ke Basis Pengetahuan")
         with st.form("form_tambah_penyakit_tab3"):
@@ -454,37 +571,37 @@ def pakar_page():
                     st.success(f"Penyakit baru '{nama_penyakit.strip()}' berhasil ditambahkan.")
                     st.rerun()
 
-    # TAB 4: EDIT / HAPUS BASIS KASUS
     with tab4:
         st.subheader("Edit atau Hapus Kasus Penyakit")
-        if len(df_penyakit) == 0:
+        if len(data_kasus) == 0:
             st.warning("Belum ada data penyakit.")
         else:
-            opsi_edit = [f"Baris {i + 1}: {df_penyakit[i]}" for i in range(len(df_penyakit))]
+            opsi_edit = [f"Baris {i + 1}: {data_kasus[i]['nama_penyakit']}" for i in range(len(data_kasus))]
             index_pilih = st.selectbox(
                 "Pilih Baris Kasus Penyakit:",
-                range(len(df_penyakit)),
+                range(len(data_kasus)),
                 format_func=lambda i: opsi_edit[i],
                 key="pilih_edit_penyakit_tab4",
             )
+            kasus_edit = data_kasus[index_pilih]
 
             penyakit_terpilih = st.text_input(
                 "Nama Penyakit",
-                value=df_penyakit[index_pilih],
-                key=f"nama_penyakit_tab4_{index_pilih}",
+                value=kasus_edit["nama_penyakit"],
+                key=f"nama_penyakit_tab4_{kasus_edit['id']}",
             )
             st.write("Sesuaikan bobot gejala untuk kasus ini:")
 
             bobot_revisi = []
             for i in range(len(df_gejala)):
-                nilai_awal = df_vektor[index_pilih][i]
+                nilai_awal = kasus_edit["vektor"][i]
                 b = st.slider(
                     df_gejala[i],
                     0.0,
                     1.0,
                     float(nilai_awal),
                     0.01,
-                    key=f"slider_edit_tab4_{index_pilih}_{i}",
+                    key=f"slider_edit_tab4_{kasus_edit['id']}_{i}",
                 )
                 bobot_revisi.append(b)
 
@@ -496,36 +613,29 @@ def pakar_page():
                     elif not any(b > 0 for b in bobot_revisi):
                         st.error("Minimal satu gejala harus memiliki bobot lebih dari 0!")
                     else:
-                        df_penyakit[index_pilih] = penyakit_terpilih.strip()
-                        df_vektor[index_pilih] = bobot_revisi
-
-                        with open("dataPenyakit.csv", "w") as f:
-                            for p in df_penyakit:
-                                p_final = '"' + p + '"' if "," in p else p
-                                f.write(p_final + "\n")
-
-                        with open("vektorPenyakit.csv", "w") as f:
-                            for baris in df_vektor:
-                                v_str = ",".join("0" if x == 0 else str(x) for x in baris)
-                                f.write(v_str + "\n")
+                        vektor_bersih = [0.0 if x == 0 else round(float(x), 2) for x in bobot_revisi]
+                        conn = get_connection()
+                        cur = conn.cursor()
+                        cur.execute(
+                            "UPDATE kasus_penyakit SET nama_penyakit = %s, vektor = %s WHERE id = %s;",
+                            (penyakit_terpilih.strip(), json.dumps(vektor_bersih), kasus_edit["id"]),
+                        )
+                        conn.commit()
+                        cur.close()
+                        conn.close()
 
                         st.success("Perubahan berhasil disimpan.")
                         st.rerun()
 
             with col_hapus:
                 if st.button("Hapus Baris Kasus Ini", key="btn_hapus_edit_tab4", use_container_width=True):
-                    if len(df_penyakit) <= 1:
+                    if len(data_kasus) <= 1:
                         st.error("Minimal harus tersisa 1 kasus penyakit di sistem!")
                     else:
-                        with open("dataPenyakit.csv", "w") as f:
-                            for i in range(len(df_penyakit)):
-                                if i != index_pilih:
-                                    p_final = '"' + df_penyakit[i] + '"' if "," in df_penyakit[i] else df_penyakit[i]
-                                    f.write(p_final + "\n")
-
-                        with open("vektorPenyakit.csv", "w") as f:
-                            for i in range(len(df_vektor)):
-                                if i != index_pilih:
-                                    v_str = ",".join("0" if x == 0 else str(x) for x in df_vektor[i])
-                                    f.write(v_str + "\n")
+                        conn = get_connection()
+                        cur = conn.cursor()
+                        cur.execute("DELETE FROM kasus_penyakit WHERE id = %s;", (kasus_edit["id"],))
+                        conn.commit()
+                        cur.close()
+                        conn.close()
                         st.rerun()
